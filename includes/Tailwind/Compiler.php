@@ -71,6 +71,12 @@ class Compiler
             }
         }
 
+        // A binary from before hashes were recorded is adopted when it matches
+        // the checksum Tailwind published for its version (nothing is run).
+        if ($this->binaryManager->getTrustState() === BinaryManager::TRUST_UNVERIFIED) {
+            $this->binaryManager->maybeAdoptLegacyBinary();
+        }
+
         // Never run a binary that does not match the hash recorded at download.
         if (!$this->binaryManager->isTrusted()) {
             return [

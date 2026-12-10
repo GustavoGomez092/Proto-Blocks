@@ -16,6 +16,10 @@
  *    re-hashed before EVERY execution. A file that no longer matches is
  *    refused and the UI asks for a re-download.
  *  - The bin directory is guarded with index.php + a deny-all .htaccess.
+ *  - A binary installed before hashes were recorded ("unverified") is never
+ *    run as it is. It is adopted only when its hash equals the checksum
+ *    Tailwind published for the version recorded at install time; otherwise
+ *    it stays refused and the admin is asked to re-download.
  *
  * Pinning (wp-config.php):
  *   define('PROTO_BLOCKS_TAILWIND_CLI_VERSION', '4.1.11');
@@ -52,6 +56,20 @@ class BinaryManager
     public const TRUST_TRUSTED = 'trusted';
     public const TRUST_UNVERIFIED = 'unverified';
     public const TRUST_MISMATCH = 'mismatch';
+
+    /**
+     * Set while a legacy-binary lookup has recently run, so an unverified
+     * binary costs at most one GitHub request per window rather than one per
+     * compile attempt.
+     */
+    public const LEGACY_CHECK_TRANSIENT = 'proto_blocks_tw_legacy_check';
+
+    /**
+     * Seconds between legacy lookups after a definite answer (checked and not
+     * adopted), and after a failed request.
+     */
+    private const LEGACY_CHECK_SECONDS = 86400;
+    private const LEGACY_RETRY_SECONDS = 3600;
 
     /**
      * Binary directory
@@ -184,6 +202,78 @@ class BinaryManager
         return is_string($actual) && hash_equals($expected, strtolower($actual))
             ? self::TRUST_TRUSTED
             : self::TRUST_MISMATCH;
+    }
+
+    /**
+     * Trust a binary that predates recorded hashes, if it is the real release.
+     *
+     * Integrity checks arrived after some sites had already downloaded the
+     * CLI. Those binaries have no recorded hash, so every compile was refused
+     * and, in on-reload mode, the site silently kept serving old CSS. Asking
+     * every such site to re-download is the safe answer, but not the only
+     * one: the file is accepted when its SHA-256 equals the checksum Tailwind
+     * published for that asset. Nothing is executed to decide this.
+     *
+     * Only an UNVERIFIED binary is considered. A MISMATCH means the file
+     * changed after a hash was recorded, and that is never adopted.
+     *
+     * @param string|null $publishedSha256 The release asset's published hash.
+     * @return bool Whether the binary is now trusted.
+     */
+    public function adoptLegacyBinary(?string $publishedSha256): bool
+    {
+        if ($this->getTrustState() !== self::TRUST_UNVERIFIED) {
+            return false;
+        }
+
+        if ($publishedSha256 === null || !preg_match('/^[a-f0-9]{64}$/i', $publishedSha256)) {
+            return false;
+        }
+
+        $actual = @hash_file('sha256', $this->getBinaryPath());
+        if (!is_string($actual) || !hash_equals(strtolower($publishedSha256), strtolower($actual))) {
+            return false;
+        }
+
+        Manager::getInstance()->updateSettings(['cli_sha256' => strtolower($actual)]);
+
+        return $this->isTrusted();
+    }
+
+    /**
+     * Look up the published checksum for the recorded CLI version and adopt
+     * the on-disk binary if it matches. Rate-limited by a transient.
+     *
+     * @return bool Whether the binary is now trusted.
+     */
+    public function maybeAdoptLegacyBinary(): bool
+    {
+        if ($this->getTrustState() !== self::TRUST_UNVERIFIED) {
+            return false;
+        }
+
+        $version = Manager::getInstance()->getSettings()['cli_version'] ?? null;
+        $version = is_string($version) ? ltrim(trim($version), 'v') : '';
+        if (!preg_match('/^\d+\.\d+\.\d+$/', $version)) {
+            return false;
+        }
+
+        if (\get_transient(self::LEGACY_CHECK_TRANSIENT)) {
+            return false;
+        }
+
+        $info = $this->getReleaseInfo($version);
+        if ($info['error'] !== null) {
+            \set_transient(self::LEGACY_CHECK_TRANSIENT, time(), self::LEGACY_RETRY_SECONDS);
+            return false;
+        }
+
+        $adopted = $this->adoptLegacyBinary($info['sha256']);
+        if (!$adopted) {
+            \set_transient(self::LEGACY_CHECK_TRANSIENT, time(), self::LEGACY_CHECK_SECONDS);
+        }
+
+        return $adopted;
     }
 
     /**
@@ -348,17 +438,20 @@ class BinaryManager
      * version pinned, the tag's release is queried for the asset digest.
      * Otherwise `releases/latest` is used.
      *
+     * An explicit $version (used to check an installed binary against its
+     * own release) always queries that tag and ignores the pins.
+     *
      * @return array{version: string|null, download_url: string|null, sha256: string|null, error: string|null}
      */
-    public function getReleaseInfo(): array
+    public function getReleaseInfo(?string $version = null): array
     {
         $binaryName = $this->getBinaryNameForPlatform();
         if (!$binaryName) {
             return ['version' => null, 'download_url' => null, 'sha256' => null, 'error' => \__('Unsupported platform', 'proto-blocks')];
         }
 
-        $pinnedVersion = self::getPinnedVersion();
-        $pinnedSha = self::getPinnedSha256();
+        $pinnedVersion = $version !== null ? ltrim($version, 'v') : self::getPinnedVersion();
+        $pinnedSha = $version !== null ? null : self::getPinnedSha256();
 
         if ($pinnedVersion !== null && $pinnedSha !== null) {
             return [

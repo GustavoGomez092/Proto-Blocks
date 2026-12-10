@@ -53,6 +53,14 @@ final class Manager
     public const RELOAD_BACKOFF_SECONDS = 60;
 
     /**
+     * Option holding the last failed compile ({message, time}), cleared by the
+     * next successful one. It is what lets a failure be seen outside the
+     * Tailwind screen: before it, a refused binary in on-reload mode only
+     * backed off and retried, and the site kept serving old CSS unnoticed.
+     */
+    public const LAST_ERROR_OPTION = 'proto_blocks_tw_last_error';
+
+    /**
      * Services
      */
     private ?BinaryManager $binaryManager = null;
@@ -305,6 +313,12 @@ final class Manager
                 'last_compiled' => time(),
                 'content_hash' => $this->getScanner()->getContentHash(),
             ]);
+            \delete_option(self::LAST_ERROR_OPTION);
+        } else {
+            \update_option(self::LAST_ERROR_OPTION, [
+                'message' => (string) ($result['message'] ?? ''),
+                'time' => time(),
+            ], false);
         }
 
         return $result;
@@ -479,16 +493,7 @@ final class Manager
         // 'cli_functional'. 'engine_setting' exposes the saved preference so
         // the settings UI can show the chosen option vs the resolved engine.
         $engineSetting = $this->getEngine();
-        $engine = $engineSetting === 'auto'
-            ? ($shellAvailable ? 'cli' : 'browser')
-            : $engineSetting;
-        if (defined('PROTO_BLOCKS_TAILWIND_ENGINE')) {
-            $forced = (string) \PROTO_BLOCKS_TAILWIND_ENGINE;
-            if (in_array($forced, ['cli', 'browser'], true)) {
-                $engine = $forced;
-            }
-        }
-        $engine = (string) \apply_filters('proto_blocks_tailwind_engine', $engine, $shellAvailable);
+        $engine = $this->resolveEngine($shellAvailable);
 
         return [
             'enabled' => $this->isEnabled(),
@@ -508,6 +513,50 @@ final class Manager
             'last_compiled' => $settings['last_compiled'],
             'needs_recompilation' => $this->needsRecompilation(),
         ];
+    }
+
+    /**
+     * The compile engine in effect: 'cli' or 'browser'.
+     *
+     * Resolution order (highest wins): the proto_blocks_tailwind_engine
+     * filter, the PROTO_BLOCKS_TAILWIND_ENGINE constant, the saved setting,
+     * then the environment ('cli' with shell access, 'browser' without).
+     */
+    public function resolveEngine(?bool $shellAvailable = null): string
+    {
+        $shellAvailable ??= $this->getBinaryManager()->isShellAvailable();
+
+        $engineSetting = $this->getEngine();
+        $engine = $engineSetting === 'auto'
+            ? ($shellAvailable ? 'cli' : 'browser')
+            : $engineSetting;
+        if (defined('PROTO_BLOCKS_TAILWIND_ENGINE')) {
+            $forced = (string) \PROTO_BLOCKS_TAILWIND_ENGINE;
+            if (in_array($forced, ['cli', 'browser'], true)) {
+                $engine = $forced;
+            }
+        }
+
+        return (string) \apply_filters('proto_blocks_tailwind_engine', $engine, $shellAvailable);
+    }
+
+    /**
+     * Why Tailwind CSS is not being compiled right now, or null when nothing
+     * is in the way. Never executes the binary (only hashes it), so it is
+     * cheap enough for an admin notice.
+     */
+    public function getCompileProblem(): ?string
+    {
+        if (!$this->isEnabled()) {
+            return null;
+        }
+
+        $engine = $this->resolveEngine();
+        $trustState = $engine === 'cli' && $this->getBinaryManager()->isInstalled()
+            ? $this->getBinaryManager()->getTrustState()
+            : BinaryManager::TRUST_MISSING;
+
+        return CompileNotice::problem($engine, $trustState, \get_option(self::LAST_ERROR_OPTION, null));
     }
 
     // Service getters

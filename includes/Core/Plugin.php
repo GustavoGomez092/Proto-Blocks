@@ -555,6 +555,9 @@ final class Plugin
         // Tailwind on-reload compilation (for development mode)
         add_action('init', [$this->getTailwindManager(), 'maybeCompileOnReload'], 99);
 
+        // Say so on every admin screen when Tailwind compiles are blocked.
+        add_action('admin_notices', [\ProtoBlocks\Tailwind\CompileNotice::class, 'render']);
+
         // Disable WordPress global styles if enabled in settings
         add_action('init', [$this->getTailwindManager(), 'maybeDisableGlobalStyles'], 10);
     }

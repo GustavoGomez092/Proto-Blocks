@@ -202,6 +202,81 @@ final class BinaryIntegrityTest extends TestCase
         $this->assertFalse($bm->isTrusted());
     }
 
+    // --- legacy binaries (installed before hashes were recorded) ----------
+
+    public function test_legacy_binary_matching_the_published_checksum_is_adopted_and_runs(): void
+    {
+        $sha = $this->writeBinary();
+        $bm = new BinaryManager($this->binDir);
+        $this->assertSame(BinaryManager::TRUST_UNVERIFIED, $bm->getTrustState());
+
+        $this->assertTrue($bm->adoptLegacyBinary(strtoupper($sha)));
+
+        $this->assertSame($sha, $GLOBALS['pb_test_options']['proto_blocks_tailwind']['cli_sha256'] ?? null, 'the adopted hash is recorded');
+        $this->assertSame(BinaryManager::TRUST_TRUSTED, $bm->getTrustState());
+        $this->assertSame('4.1.0', $bm->getVersion());
+    }
+
+    public function test_legacy_binary_not_matching_the_published_checksum_stays_refused_and_is_never_run(): void
+    {
+        $this->writeBinary("#!/bin/sh\ntouch " . escapeshellarg($this->binDir . 'pwned') . "\necho \"~ tailwindcss v4.1.0\"\n");
+        $bm = new BinaryManager($this->binDir);
+
+        $this->assertFalse($bm->adoptLegacyBinary(str_repeat('a', 64)));
+
+        $this->assertArrayNotHasKey('proto_blocks_tailwind', $GLOBALS['pb_test_options'], 'nothing is recorded');
+        $this->assertSame(BinaryManager::TRUST_UNVERIFIED, $bm->getTrustState());
+        $this->assertNull($bm->getVersion());
+        $this->assertFileDoesNotExist($this->binDir . 'pwned', 'deciding must never execute the binary');
+    }
+
+    public function test_a_binary_whose_recorded_hash_no_longer_matches_is_never_adopted(): void
+    {
+        $this->writeBinary();
+        $GLOBALS['pb_test_options']['proto_blocks_tailwind'] = ['cli_sha256' => str_repeat('b', 64)];
+        $bm = new BinaryManager($this->binDir);
+        $this->assertSame(BinaryManager::TRUST_MISMATCH, $bm->getTrustState());
+
+        // Even when the caller offers the file's own hash: a mismatch means the
+        // file changed after a hash was recorded, and only a re-download fixes it.
+        $this->assertFalse($bm->adoptLegacyBinary((string) hash_file('sha256', $this->binDir . 'tailwindcss')));
+        $this->assertSame(BinaryManager::TRUST_MISMATCH, $bm->getTrustState());
+    }
+
+    public function test_legacy_adoption_rejects_a_missing_or_malformed_checksum(): void
+    {
+        $this->writeBinary();
+        $bm = new BinaryManager($this->binDir);
+
+        $this->assertFalse($bm->adoptLegacyBinary(null));
+        $this->assertFalse($bm->adoptLegacyBinary(''));
+        $this->assertFalse($bm->adoptLegacyBinary('sha256:' . str_repeat('a', 64)));
+        $this->assertSame(BinaryManager::TRUST_UNVERIFIED, $bm->getTrustState());
+    }
+
+    public function test_legacy_lookup_is_skipped_without_a_recorded_version(): void
+    {
+        $this->writeBinary();
+        $GLOBALS['pb_test_options']['proto_blocks_tailwind'] = ['cli_version' => null];
+        $bm = new BinaryManager($this->binDir);
+
+        // Returns before any network request (none is stubbed here).
+        $this->assertFalse($bm->maybeAdoptLegacyBinary());
+        $this->assertSame(BinaryManager::TRUST_UNVERIFIED, $bm->getTrustState());
+    }
+
+    public function test_legacy_lookup_is_rate_limited(): void
+    {
+        $this->writeBinary();
+        $GLOBALS['pb_test_options']['proto_blocks_tailwind'] = ['cli_version' => '4.1.0'];
+        $GLOBALS['pb_test_transients'][BinaryManager::LEGACY_CHECK_TRANSIENT] = ['value' => time(), 'expiration' => 3600];
+        $bm = new BinaryManager($this->binDir);
+
+        // Inside the window: no request is made (none is stubbed here).
+        $this->assertFalse($bm->maybeAdoptLegacyBinary());
+        unset($GLOBALS['pb_test_transients'][BinaryManager::LEGACY_CHECK_TRANSIENT]);
+    }
+
     // --- directory guard --------------------------------------------------
 
     public function test_deny_all_guard_writes_index_and_htaccess(): void
